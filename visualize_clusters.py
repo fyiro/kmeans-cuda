@@ -3,6 +3,7 @@ import struct
 import time
 from pathlib import Path
 import umap
+import sklearn
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -18,7 +19,6 @@ def load_mnist_images(path):
 
 
 def load_assignments(path):
-    """Returns (true_labels, cluster_ids) as int arrays, indexed by image_id."""
     arr = np.loadtxt(path, delimiter=",", skiprows=1, dtype=np.int32)
     # each rows are image_id, true_label, cluster_id
     # in accesding order
@@ -53,10 +53,19 @@ def main():
     assert len(y) == len(X), "assignments.csv row count != image count"
     print(f"  {len(y)} assignments, {clusters.max() + 1} clusters")
 
+    y_pred = np.zeros_like(y)
+
+    for c in np.unique(clusters):
+        mask = (clusters == c)
+        majority_label = np.bincount(y[mask]).argmax()
+        y_pred[mask] = majority_label
+
+    print(f"Precision: {precision}\nAccuracy: {accuracy}\n F1: {f1}")
+
     # Computing using PCA
     t = time.time()
     X_pca = PCA(n_components=2, random_state=args.seed).fit_transform(X)
-    
+
     # Subsampling
     rng = np.random.default_rng(args.seed)
     idx = rng.choice(len(X), size=args.umap_sample, replace=False)
@@ -68,7 +77,7 @@ def main():
 
     # Plotting starts here
     print("rendering...")
-    pca_pts      = X_pca[idx] 
+    pca_pts      = X_pca[idx]
     cluster_sub  = clusters[idx]
     y_sub        = y[idx]
 

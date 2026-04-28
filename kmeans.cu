@@ -42,6 +42,20 @@ float* loadMNISTImages(const char* filepath, int* num_images) {
     for (int i = 0; i < (int)(n_images * dim); i++)
         data[i] = raw[i] / 255.0f;
 
+    for (int img = 0; img < *num_images; img++) {
+        float norm = 0.0f;
+
+        for (int j = 0; j < dim; j++) {
+            float val = data[img * dim + j];
+            norm += val * val;
+        }
+        norm = sqrtf(norm) + 1e-8f;
+
+        for (int j = 0; j < dim; j++) {
+            data[img * dim + j] /= norm;
+        }
+    }
+
     free(raw);
     return data;
 }
@@ -132,7 +146,6 @@ __global__ void assignCentroid(ui* assignments, float* data, int num_vecs, float
 
     
     for (int current_k = 0; current_k < k; current_k++) {
-
         // Distance Operation
         float running_sum = 0;
         for (int current_dim = 0; current_dim < dim; current_dim++) {
@@ -209,7 +222,6 @@ void kmeans(float* h_data, float* h_centroids, ui* h_assignments, int N, int k, 
     int blocksK = (k + ThrPerBlk - 1) / ThrPerBlk;
 
     for(int i = 0; i < max_iterations; i++){
-
         assignCentroid<<<blocksN, ThrPerBlk>>>(d_assignments, d_data, N,
                                          d_centroids, (ui)k, dim);
 
@@ -246,6 +258,97 @@ void saveAssignmentsCSV(const char* filepath, const ui* assignments,
     printf("  wrote assignments: %s (%d rows)\n", filepath, N);
 }
 
+void saveSummaryTXT(const char* filepath, const ui* assignments, const int* labels, int N, int k , int dim, int max_iterations, float kmeans_ms) {
+    const int NC = 10; 
+
+    int* hist = (int*)calloc(k * NC, sizeof(int));
+    for (int i = 0; i < N; i++) {
+        hist[(int)assignments[i] * NC + labels[i]]++;
+    }
+    int cluster_to_digit[64];
+    for (int c = 0; c < k; c++) {
+        int best_d = 0, best_count = -1;
+        for (int d = 0; d < NC; d++) {
+            int v = hist[c * NC + d];
+            if (v > best_count) { best_count = v; best_d = d; }
+        }
+        cluster_to_digit[c] = best_d;
+    }
+    free(hist);
+
+    int confusion[10][10] = {0};
+    int tp[10] = {0}, fp[10] = {0}, fn[10] = {0}, support[10] = {0};
+    int correct = 0;
+    for (int i = 0; i < N; i++) {
+        int pred = cluster_to_digit[assignments[i]];
+        int t    = labels[i];
+        confusion[t][pred]++;
+        support[t]++;
+        if (pred == t) { tp[t]++; correct++; }
+        else           { fp[pred]++; fn[t]++; }
+    }
+
+    // ---- 3. precision, recall, F1, macro-F1 ----
+    float precision[10], recall[10], f1[10];
+    float sum_f1 = 0.0f;
+    float sum_precision = 0.0f;
+    for (int d = 0; d < NC; d++) {
+        precision[d] = (tp[d] + fp[d]) > 0 ? (float)tp[d] / (tp[d] + fp[d]) : 0.0f;
+        sum_precision += precision[d];
+        recall[d]    = (tp[d] + fn[d]) > 0 ? (float)tp[d] / (tp[d] + fn[d]) : 0.0f;
+        f1[d]        = (precision[d] + recall[d]) > 0
+                       ? 2.0f * precision[d] * recall[d] / (precision[d] + recall[d])
+                       : 0.0f;
+        sum_f1 += f1[d];
+    }
+    float prec = (float) sum_precision / (float) NC;
+    float accuracy = (float)correct / (float)N;
+    float macro_f1 = sum_f1 / (float)NC;
+
+    // ---- 4. emit report to both stdout and file ----
+    FILE* fout = fopen(filepath, "w");
+    if (!fout) { fprintf(stderr, "could not write %s\n", filepath); }
+
+    FILE* sinks[2] = { stdout, fout };
+    int n_sinks = (fout != NULL) ? 2 : 1;
+
+    for (int s = 0; s < n_sinks; s++) {
+        FILE* out = sinks[s];
+        if (s == 1) {
+            fprintf(out, "Clustering evaluation\n");
+            fprintf(out, "=====================\n");
+            fprintf(out, "N = %d, k = %d\n", N, k);
+        }
+
+        fprintf(out, "\nPer-class metrics:\n");
+        fprintf(out, "  digit  support   precision    recall        F1\n");
+        for (int d = 0; d < NC; d++) {
+            fprintf(out, "  %5d  %7d   %9.4f  %8.4f  %8.4f\n",
+                    d, support[d], precision[d], recall[d], f1[d]);
+        }
+
+        fprintf(out, "\n");
+        fprintf(out, "Precision  : %.4f  (%.2f%%)\n", prec, prec * 100.0f);
+        fprintf(out, "Accuracy  : %.4f  (%.2f%%)\n", accuracy, accuracy * 100.0f);
+        fprintf(out, "Macro F1  : %.4f\n", macro_f1);
+
+        fprintf(out, "\nK-means run summary\n");
+        fprintf(out, "===================\n");
+        fprintf(out, "N (data points)   : %d\n", N);
+        fprintf(out, "k (clusters)      : %d\n", k);
+        fprintf(out, "dim               : %d\n", dim);
+        fprintf(out, "max_iterations    : %d\n", max_iterations);
+        fprintf(out, "kmeans wall time  : %.2f ms\n", kmeans_ms);
+        fprintf(out, "ms / iteration    : %.2f\n", kmeans_ms / (float)max_iterations);
+        fprintf(out, "\n");
+
+    }
+
+    if (fout) {
+        fclose(fout);
+    }
+}
+
 int main() {
     int N, num_labels;
     int k        = 10;
@@ -265,7 +368,7 @@ int main() {
     }
 
     initCentroids(h_data, h_centroids, N, k, dim);
-
+    srand(time(NULL));
     //Check distances between Centroids after intialization
     printf("\npairwise centroid distances:\n");
     for (int i = 0; i < k; i++) {
@@ -291,6 +394,13 @@ int main() {
 
     kmeans(h_data, h_centroids, h_assignments, N, k, dim, max_iterations);
 
+    cudaEventRecord(t1);
+    cudaEventSynchronize(t1);
+    float kmeans_ms = 0.0f;
+    cudaEventElapsedTime(&kmeans_ms, t0, t1);
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+
     int counts[10] = {};
     for (int i = 0; i < N; i++){
         counts[h_assignments[i]]++;
@@ -302,6 +412,7 @@ int main() {
     }
 
     saveAssignmentsCSV("assignments.csv", h_assignments, h_labels, N);
+    saveSummaryTXT("summary.txt", h_assignments, h_labels, N, k, dim, max_iterations, kmeans_ms);
 
     free(h_data);
     free(h_labels);
